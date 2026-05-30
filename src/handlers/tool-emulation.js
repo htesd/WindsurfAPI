@@ -791,8 +791,14 @@ const GLM47_ARG_VALUE_CLOSE = '</arg_value>';
 // `parseToolCallOpenTag` matches the `<tool_call` opening tag in either the
 // bare (`<tool_call>`) or attribute (`<tool_call name="X">`) form and returns
 // the byte offset just past the `>` plus the extracted name (or null).
-const TOOL_CALL_OPEN_RE = /<tool_call(\s[^>]*)?>/;
-const TOOL_CALL_NAME_ATTR_RE = /\bname\s*=\s*"([^"]*)"/;
+//
+// The attribute portion is intentionally STRICT: either nothing (`<tool_call>`)
+// or one-or-more real `key="v"` / `key='v'` / bare-`key` attributes separated
+// by whitespace. This prevents ordinary prose like `the literal <tool_call in
+// docs>` from being mistaken for an opening tag and swallowed.
+const TOOL_CALL_OPEN_RE =
+  /<tool_call(\s+[a-zA-Z_:][\w:.-]*(\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?)*\s*>/;
+const TOOL_CALL_NAME_ATTR_RE = /\bname\s*=\s*("([^"]*)"|'([^']*)')/;
 
 function parseToolCallOpenTag(buffer, fromIndex = 0) {
   TOOL_CALL_OPEN_RE.lastIndex = 0;
@@ -802,16 +808,17 @@ function parseToolCallOpenTag(buffer, fromIndex = 0) {
   const start = fromIndex + m.index;
   const end = start + m[0].length; // offset just past '>'
   let name = null;
-  if (m[1]) {
-    const nm = TOOL_CALL_NAME_ATTR_RE.exec(m[1]);
-    if (nm) name = nm[1];
-  }
+  const nm = TOOL_CALL_NAME_ATTR_RE.exec(m[0]);
+  if (nm) name = nm[2] !== undefined ? nm[2] : nm[3];
   return { start, end, name };
 }
 
 // Parse a Claude-style `<parameter name="k">v</parameter>` sequence into an
-// args object. Numeric / boolean-looking values are coerced; everything else
-// stays a string. Returns null if no <parameter> tags are present.
+// args object. Values are kept as STRINGS verbatim — the parser has no tool
+// schema, so guessing types corrupts zip codes ("00123"), large integers
+// (precision loss), and string-valued flags ("false"). The downstream tool
+// executor coerces against the real schema. Returns null if no <parameter>
+// tags are present.
 function parseXmlParameterArgs(body) {
   const re = /<parameter\s+name\s*=\s*"([^"]+)"\s*>([\s\S]*?)<\/parameter>/g;
   const args = {};
@@ -819,12 +826,7 @@ function parseXmlParameterArgs(body) {
   let found = false;
   while ((m = re.exec(body)) !== null) {
     found = true;
-    const key = m[1];
-    const raw = m[2].trim();
-    if (/^-?\d+$/.test(raw)) args[key] = Number.parseInt(raw, 10);
-    else if (/^-?\d*\.\d+$/.test(raw)) args[key] = Number.parseFloat(raw);
-    else if (raw === 'true' || raw === 'false') args[key] = raw === 'true';
-    else args[key] = raw;
+    args[m[1]] = m[2].trim();
   }
   return found ? args : null;
 }
@@ -1280,6 +1282,7 @@ export class ToolCallStreamParser {
         this._pendingToolName = tcMatch.name;
         this.inToolCall = true;
       } else if (tagType === 'tr') {
+        this._pendingToolName = null;
         const closeAngle = this.buffer.indexOf('>', nextIdx + TR_PREFIX.length);
         if (closeAngle === -1) {
           this.buffer = this.buffer.slice(nextIdx);
@@ -1288,9 +1291,11 @@ export class ToolCallStreamParser {
         this.buffer = this.buffer.slice(closeAngle + 1);
         this.inToolResult = true;
       } else if (tagType === 'code') {
+        this._pendingToolName = null;
         this.buffer = this.buffer.slice(nextIdx);
         this.inToolCode = true;
       } else if (tagType === 'bare') {
+        this._pendingToolName = null;
         this.buffer = this.buffer.slice(nextIdx);
         this.inBareCall = true;
       }
@@ -1317,20 +1322,14 @@ export class ToolCallStreamParser {
     this.buffer = '';
     if (this.inToolCall) {
       this.inToolCall = false;
-      // Dangling <tool_call> that never closed. If we captured a name
-      // attribute, try resolving the partial body anyway (some models drop
-      // the closing tag); otherwise surface the raw tag back as text.
+      // Dangling <tool_call> that never closed (truncated output / mid-
+      // generation cutoff). Do NOT fabricate a tool call from an incomplete
+      // frame — surface the raw tag back as text so the agent loop doesn't
+      // fire a half-formed call. Preserve the name attribute in the echoed tag.
       const attrName = this._pendingToolName;
       this._pendingToolName = null;
-      if (attrName) {
-        const resolved = resolveToolCallBody(remaining, attrName);
-        if (resolved) {
-          this._totalSeen++;
-          return { text: '', toolCalls: [{ id: `call_${this._totalSeen}_${Date.now().toString(36)}`, ...resolved }] };
-        }
-        return { text: `<tool_call name="${attrName}">${remaining}`, toolCalls: [] };
-      }
-      return { text: `<tool_call>${remaining}`, toolCalls: [] };
+      const openTag = attrName ? `<tool_call name="${attrName}">` : '<tool_call>';
+      return { text: `${openTag}${remaining}`, toolCalls: [] };
     }
     if (this.inToolResult) {
       this.inToolResult = false;
