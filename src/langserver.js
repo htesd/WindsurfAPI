@@ -148,12 +148,35 @@ function dataDirForKey(key) {
   return `${root}/${key}`;
 }
 
-function proxyUrl(proxy) {
+// Build the proxy URL string handed to the language_server via HTTPS_PROXY/
+// HTTP_PROXY. The scheme MUST reflect proxy.type: Go's
+// http.ProxyFromEnvironment understands socks5:// and socks5h:// (Go 1.16+),
+// so a SOCKS5 account proxy is emitted as socks5://… rather than coerced to
+// http:// — the latter made the Go LS treat a SOCKS5 listener as an HTTP
+// proxy and fail every upstream dial. Default port differs by scheme
+// (socks → 1080, http → 8080).
+export function proxyUrl(proxy) {
   if (!proxy || !proxy.host) return null;
   const auth = proxy.username
     ? `${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password || '')}@`
     : '';
-  return `http://${auth}${proxy.host}:${proxy.port || 8080}`;
+  const type = String(proxy.type || 'http').toLowerCase();
+  let scheme;
+  let defaultPort;
+  if (type === 'socks5' || type === 'socks') {
+    scheme = 'socks5';
+    defaultPort = 1080;
+  } else if (type === 'socks5h') {
+    scheme = 'socks5h';
+    defaultPort = 1080;
+  } else if (type === 'https') {
+    scheme = 'https';
+    defaultPort = 8080;
+  } else {
+    scheme = 'http';
+    defaultPort = 8080;
+  }
+  return `${scheme}://${auth}${proxy.host}:${proxy.port || defaultPort}`;
 }
 
 // Pass only what the LS binary actually needs to its child env. Forwarding
