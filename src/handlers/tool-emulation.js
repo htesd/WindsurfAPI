@@ -778,6 +778,84 @@ const GLM47_ARG_KEY_CLOSE = '</arg_key>';
 const GLM47_ARG_VALUE_OPEN = '<arg_value>';
 const GLM47_ARG_VALUE_CLOSE = '</arg_value>';
 
+// Some models (observed: DeepSeek-V4 on provider=deepseek) ignore the
+// canonical `<tool_call>{"name":...,"arguments":{...}}</tool_call>` protocol
+// and instead put the function name in a tag ATTRIBUTE:
+//
+//   <tool_call name="Glob"> {"pattern":"**/*.java"} </tool_call>
+//
+// or emit a Claude-style `<parameter>` body with no JSON wrapper:
+//
+//   <tool_call name="read_url"><parameter name="url">https://…</parameter></tool_call>
+//
+// `parseToolCallOpenTag` matches the `<tool_call` opening tag in either the
+// bare (`<tool_call>`) or attribute (`<tool_call name="X">`) form and returns
+// the byte offset just past the `>` plus the extracted name (or null).
+const TOOL_CALL_OPEN_RE = /<tool_call(\s[^>]*)?>/;
+const TOOL_CALL_NAME_ATTR_RE = /\bname\s*=\s*"([^"]*)"/;
+
+function parseToolCallOpenTag(buffer, fromIndex = 0) {
+  TOOL_CALL_OPEN_RE.lastIndex = 0;
+  const slice = fromIndex ? buffer.slice(fromIndex) : buffer;
+  const m = TOOL_CALL_OPEN_RE.exec(slice);
+  if (!m) return null;
+  const start = fromIndex + m.index;
+  const end = start + m[0].length; // offset just past '>'
+  let name = null;
+  if (m[1]) {
+    const nm = TOOL_CALL_NAME_ATTR_RE.exec(m[1]);
+    if (nm) name = nm[1];
+  }
+  return { start, end, name };
+}
+
+// Parse a Claude-style `<parameter name="k">v</parameter>` sequence into an
+// args object. Numeric / boolean-looking values are coerced; everything else
+// stays a string. Returns null if no <parameter> tags are present.
+function parseXmlParameterArgs(body) {
+  const re = /<parameter\s+name\s*=\s*"([^"]+)"\s*>([\s\S]*?)<\/parameter>/g;
+  const args = {};
+  let m;
+  let found = false;
+  while ((m = re.exec(body)) !== null) {
+    found = true;
+    const key = m[1];
+    const raw = m[2].trim();
+    if (/^-?\d+$/.test(raw)) args[key] = Number.parseInt(raw, 10);
+    else if (/^-?\d*\.\d+$/.test(raw)) args[key] = Number.parseFloat(raw);
+    else if (raw === 'true' || raw === 'false') args[key] = raw === 'true';
+    else args[key] = raw;
+  }
+  return found ? args : null;
+}
+
+// Resolve a `<tool_call …>BODY</tool_call>` inner body into {name, arguments}.
+// Handles three shapes in priority order:
+//   1. JSON body `{"name":...,"arguments":{...}}` (canonical)
+//   2. JSON body `{...}` paired with a name from the tag attribute
+//   3. `<parameter name="k">v</parameter>` body paired with the tag-attr name
+// `attrName` is the name extracted from `<tool_call name="X">` (may be null).
+// Returns null when nothing usable can be extracted.
+function resolveToolCallBody(body, attrName) {
+  const trimmed = body.trim();
+  const parsed = safeParseJson(trimmed);
+  if (parsed && typeof parsed.name === 'string') {
+    const args = parsed.arguments;
+    const argsJson = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+    return { name: parsed.name, argumentsJson: argsJson };
+  }
+  // JSON args object without an embedded name — use the tag attribute.
+  if (parsed && attrName && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return { name: attrName, argumentsJson: JSON.stringify(parsed) };
+  }
+  // Claude-style <parameter> body — needs the tag attribute for the name.
+  if (attrName) {
+    const xmlArgs = parseXmlParameterArgs(trimmed);
+    if (xmlArgs) return { name: attrName, argumentsJson: JSON.stringify(xmlArgs) };
+  }
+  return null;
+}
+
 function parseGlm47ToolCallBody(body) {
   if (typeof body !== 'string') return null;
   const raw = body.trim();
@@ -930,6 +1008,7 @@ export class ToolCallStreamParser {
   constructor(options = {}) {
     this.buffer = '';
     this.inToolCall = false;
+    this._pendingToolName = null; // name from <tool_call name="X"> attribute
     this.inToolResult = false;
     this.inToolCode = false;
     this.inBareCall = false;
@@ -1096,9 +1175,11 @@ export class ToolCallStreamParser {
       if (this.inToolCall) {
         if (this.buffer.length > TOOL_XML_BODY_MAX) {
           log.warn(`ToolCallStreamParser: <tool_call> body exceeds 65KB (${this.buffer.length} bytes), emitting as text`);
-          pushText(`${TC_OPEN}${this.buffer}`);
+          const openTag = this._pendingToolName ? `<tool_call name="${this._pendingToolName}">` : TC_OPEN;
+          pushText(`${openTag}${this.buffer}`);
           this.buffer = '';
           this.inToolCall = false;
+          this._pendingToolName = null;
           continue;
         }
         const closeIdx = this.buffer.indexOf(TC_CLOSE);
@@ -1106,19 +1187,23 @@ export class ToolCallStreamParser {
         const body = this.buffer.slice(0, closeIdx).trim();
         this.buffer = this.buffer.slice(closeIdx + TC_CLOSE.length);
         this.inToolCall = false;
+        const attrName = this._pendingToolName;
+        this._pendingToolName = null;
 
-        const parsed = safeParseJson(body);
-        if (parsed && typeof parsed.name === 'string') {
-          const args = parsed.arguments;
-          const argsJson = typeof args === 'string' ? args : JSON.stringify(args ?? {});
-          log.debug(`ToolParser: matched xml format, name=${parsed.name}`);
+        // Resolve JSON body, name-attribute + JSON, or name-attribute +
+        // <parameter> body (DeepSeek-V4 attribute form). See
+        // resolveToolCallBody for the priority order.
+        const resolved = resolveToolCallBody(body, attrName);
+        if (resolved) {
+          log.debug(`ToolParser: matched xml format, name=${resolved.name}`);
           pushTool({
             id: `call_${this._totalSeen}_${Date.now().toString(36)}`,
-            name: parsed.name,
-            argumentsJson: argsJson,
+            name: resolved.name,
+            argumentsJson: resolved.argumentsJson,
           });
         } else {
-          pushText(`<tool_call>${body}</tool_call>`);
+          const openTag = attrName ? `<tool_call name="${attrName}">` : '<tool_call>';
+          pushText(`${openTag}${body}</tool_call>`);
         }
         continue;
       }
@@ -1139,7 +1224,11 @@ export class ToolCallStreamParser {
 
       // ── Normal mode — scan for the next opening tag ──
       const mode = TOOL_PARSE_MODE;
-      const tcIdx = (mode === 'auto' || mode === 'xml') ? this.buffer.indexOf(TC_OPEN) : -1;
+      // Match `<tool_call>` OR `<tool_call name="X">` (DeepSeek-V4 attribute
+      // form). parseToolCallOpenTag only matches a COMPLETE tag (needs `>`),
+      // so a tag split across chunks falls through to the partial-hold below.
+      const tcMatch = (mode === 'auto' || mode === 'xml') ? parseToolCallOpenTag(this.buffer) : null;
+      const tcIdx = tcMatch ? tcMatch.start : -1;
       const trIdx = this.buffer.indexOf(TR_PREFIX);
       const tcCodeIdx = this.parseToolCode && (mode === 'auto' || mode === 'tool_code') ? this.buffer.indexOf(TC_CODE) : -1;
       const tcBareIdx = this.parseBareJson && (mode === 'auto' || mode === 'json') ? this.buffer.indexOf(TC_BARE) : -1;
@@ -1171,6 +1260,13 @@ export class ToolCallStreamParser {
             }
           }
         }
+        // Hold an incomplete `<tool_call` / `<tool_call name="…"` opening tag
+        // that hasn't received its closing `>` yet, so the attribute form
+        // isn't emitted as text when the tag is split across chunks.
+        const partialOpen = this.buffer.lastIndexOf('<tool_call');
+        if (partialOpen !== -1 && this.buffer.indexOf('>', partialOpen) === -1) {
+          holdLen = Math.max(holdLen, this.buffer.length - partialOpen);
+        }
         const emitUpto = this.buffer.length - holdLen;
         if (emitUpto > 0) pushText(this.buffer.slice(0, emitUpto));
         this.buffer = this.buffer.slice(emitUpto);
@@ -1180,7 +1276,8 @@ export class ToolCallStreamParser {
       if (nextIdx > 0) pushText(this.buffer.slice(0, nextIdx));
 
       if (tagType === 'tc') {
-        this.buffer = this.buffer.slice(nextIdx + TC_OPEN.length);
+        this.buffer = this.buffer.slice(tcMatch.end);
+        this._pendingToolName = tcMatch.name;
         this.inToolCall = true;
       } else if (tagType === 'tr') {
         const closeAngle = this.buffer.indexOf('>', nextIdx + TR_PREFIX.length);
@@ -1220,6 +1317,19 @@ export class ToolCallStreamParser {
     this.buffer = '';
     if (this.inToolCall) {
       this.inToolCall = false;
+      // Dangling <tool_call> that never closed. If we captured a name
+      // attribute, try resolving the partial body anyway (some models drop
+      // the closing tag); otherwise surface the raw tag back as text.
+      const attrName = this._pendingToolName;
+      this._pendingToolName = null;
+      if (attrName) {
+        const resolved = resolveToolCallBody(remaining, attrName);
+        if (resolved) {
+          this._totalSeen++;
+          return { text: '', toolCalls: [{ id: `call_${this._totalSeen}_${Date.now().toString(36)}`, ...resolved }] };
+        }
+        return { text: `<tool_call name="${attrName}">${remaining}`, toolCalls: [] };
+      }
       return { text: `<tool_call>${remaining}`, toolCalls: [] };
     }
     if (this.inToolResult) {
